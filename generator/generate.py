@@ -31,8 +31,10 @@ import re
 import ssl
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
+from collections.abc import Callable
 
 import yaml
 
@@ -47,11 +49,15 @@ TOR_URLS = [
     "https://check.torproject.org/torbulkexitlist",
     "https://raw.githubusercontent.com/SecOps-Institute/Tor-IP-Addresses/master/tor-exit-nodes.lst",
 ]
+# Parsed for crsRegexRules and for the inline-regex fallback of CRS_DATA_LISTS. Parsing a file
+# emits nothing by itself: only rule ids listed in waf-config.yaml are used (934 stays Node-free).
 CRS_CONF_FILES = {
+    "913": "REQUEST-913-SCANNER-DETECTION.conf",
     "921": "REQUEST-921-PROTOCOL-ATTACK.conf",
     "930": "REQUEST-930-APPLICATION-ATTACK-LFI.conf",
     "931": "REQUEST-931-APPLICATION-ATTACK-RFI.conf",
     "932": "REQUEST-932-APPLICATION-ATTACK-RCE.conf",
+    "934": "REQUEST-934-APPLICATION-ATTACK-GENERIC.conf",
     "941": "REQUEST-941-APPLICATION-ATTACK-XSS.conf",
     "942": "REQUEST-942-APPLICATION-ATTACK-SQLI.conf",
     "943": "REQUEST-943-APPLICATION-ATTACK-SESSION-FIXATION.conf",
@@ -259,6 +265,78 @@ def make_rule(name: str, conditions: list[dict], cfg: dict) -> dict:
     return {"name": name, "when": when, "action": action(name, cfg)}
 
 
+# --------------------------------------------------------------------------- resilient CRS sources
+Fetch = Callable[[str], str]
+FETCH_ERRORS = (urllib.error.URLError, OSError)  # HTTPError (404) is a URLError; timeouts are OSError
+
+
+def fetch_crs_conf(fetch: Fetch, files: dict[str, str], ref: str,
+                   notes: list[str]) -> tuple[dict[int, dict], list[str]]:
+    """Parses every CRS .conf file it can download; returns (rules by id, files that failed)."""
+    parsed: dict[int, dict] = {}
+    failed: list[str] = []
+    for fname in files.values():
+        try:
+            parsed.update(parse_crs_conf(fetch(CRS_RAW.format(ref=ref, file=fname))))
+        except FETCH_ERRORS as e:
+            notes.append(f"CRS {ref} `{fname}` unavailable ({e}); its rules were not rebuilt")
+            failed.append(fname)
+    return parsed, failed
+
+
+def data_list_rule(fname: str, spec: tuple[str, str, int], fetch: Fetch, parsed: dict[int, dict],
+                   ref: str, cfg: dict, notes: list[str]) -> tuple[dict | None, str | None]:
+    """Rule from a CRS .data list. CRS sometimes deletes a list and inlines it as an @rx regex in
+    the rule that used it (v4.31.0: 913100, 932120), so fall back to that rule's regex."""
+    name, target, crs_id = spec
+    try:
+        text = fetch(CRS_RAW.format(ref=ref, file=fname))
+    except FETCH_ERRORS as e:
+        return _inline_rule(fname, spec, parsed, ref, cfg, notes, str(e))
+    words = data_entries(text)
+    alt = trie_regex(words)
+    rx = (r"(?i)\?.*?" + alt) if target == "args" else "(?i)" + alt
+    if not compiles(rx):
+        notes.append(f"{name}: generated regex did not compile, skipped")
+        return None, None
+    return (make_rule(name, [cond(target, rx, cfg)], cfg),
+            f"CRS {ref} `{fname}` ({len(words)} entries, rule {crs_id})")
+
+
+def _inline_rule(fname: str, spec: tuple[str, str, int], parsed: dict[int, dict], ref: str,
+                 cfg: dict, notes: list[str], error: str) -> tuple[dict | None, str | None]:
+    name, target, crs_id = spec
+    r = parsed.get(crs_id)
+    if not r or r["chained"] or not r["op"].startswith("@rx "):
+        notes.append(f"{name}: `{fname}` unavailable in CRS {ref} ({error}) and rule {crs_id} "
+                     "has no usable inline regex")
+        return None, None
+    rx = to_cdn_regex(r["op"][4:], "url" if target == "path" else target)
+    if not compiles(rx):
+        notes.append(f"{name}: inline regex of rule {crs_id} is not portable, skipped")
+        return None, None
+    notes.append(f"{name}: `{fname}` unavailable in CRS {ref} ({error}); "
+                 f"using the inline regex of rule {crs_id}")
+    return (make_rule(name, [cond(target, rx, cfg)], cfg),
+            f"CRS {ref} inline regex of rule {crs_id} (`{fname}` no longer published)")
+
+
+def keep_previous(failed: set[str], sections: dict[str, list[dict]], origin: dict[str, str],
+                  notes: list[str], prev_path: Path) -> None:
+    """A source that was unavailable this run keeps the previous build's rule (no flapping PRs,
+    no silently dropped protection). Rules that were built fresh are never replaced."""
+    missing = sorted(n for n in failed if n not in sections)
+    if not missing or not prev_path.exists():
+        return
+    prev = {r["name"]: r for r in (yaml.safe_load(prev_path.read_text()) or {})
+            .get("data", {}).get("trafficFilters", {}).get("rules", [])}
+    for name in missing:
+        if name in prev:
+            sections[name] = [prev[name]]
+            origin[name] = "previous build (source unavailable this run)"
+            notes.append(f"{name}: source unavailable, kept previous version")
+
+
 # --------------------------------------------------------------------------- YAML output
 class Dumper(yaml.SafeDumper):
     pass
@@ -335,21 +413,21 @@ def main() -> int:
     sections: dict[str, list[dict]] = {}
     origin: dict[str, str] = {}
 
+    failed: set[str] = set()  # rule names whose source was unavailable -> keep previous build's rule
+
+    # ---- CRS rule files (parsed first: data lists fall back to their rule's inline regex)
+    parsed, conf_failed = fetch_crs_conf(f.get, CRS_CONF_FILES, ref, notes)
+
     # ---- CRS data lists
-    for fname, (name, target, crs_id) in CRS_DATA_LISTS.items():
-        words = data_entries(f.get(CRS_RAW.format(ref=ref, file=fname)))
-        alt = trie_regex(words)
-        rx = (r"(?i)\?.*?" + alt) if target == "args" else "(?i)" + alt
-        if not compiles(rx):
-            notes.append(f"{name}: generated regex did not compile, skipped")
-            continue
-        sections[name] = [make_rule(name, [cond(target, rx, cfg)], cfg)]
-        origin[name] = f"CRS {ref} `{fname}` ({len(words)} entries, rule {crs_id})"
+    for fname, spec in CRS_DATA_LISTS.items():
+        rule, src = data_list_rule(fname, spec, f.get, parsed, ref, cfg, notes)
+        if rule and src:
+            sections[spec[0]] = [rule]
+            origin[spec[0]] = src
+        else:
+            failed.add(spec[0])
 
     # ---- CRS regex rules
-    parsed: dict[int, dict] = {}
-    for fam, fname in CRS_CONF_FILES.items():
-        parsed.update(parse_crs_conf(f.get(CRS_RAW.format(ref=ref, file=fname))))
     for name, ids in cfg["crsRegexRules"].items():
         conds, used = [], []
         for rid in ids:
@@ -375,10 +453,18 @@ def main() -> int:
         if conds:
             sections[name] = [make_rule(name, conds, cfg)]
             origin[name] = f"CRS {ref} rules " + ", ".join(map(str, used))
+        elif conf_failed:
+            failed.add(name)
 
     # ---- Datacenter ASNs (rate limit, not block)
+    asns: list[int] = []
     if cfg.get("rateLimitDatacenterAsns"):
-        asns = sorted({int(m.group(1)) for m in re.finditer(r"^AS(\d+)", f.get(X4B_ASN), re.M)})
+        try:
+            asns = sorted({int(m.group(1)) for m in re.finditer(r"^AS(\d+)", f.get(X4B_ASN), re.M)})
+        except FETCH_ERRORS as e:
+            notes.append(f"X4BNet ASN list unavailable ({e})")
+            failed.add("ratelimit-datacenter-asn")
+    if asns:
         sections["ratelimit-datacenter-asn"] = [{
             "name": "ratelimit-datacenter-asn",
             "when": {"allOf": [
@@ -411,19 +497,13 @@ def main() -> int:
     ai_tokens: list[str] = []
     ai_list_failed = False
     if cfg.get("bots"):
-        bsec, borig, ai_tokens, failed = bots.build(f.get, cfg, notes)
-        ai_list_failed = "bots-ai-block" in failed
+        bsec, borig, ai_tokens, bots_failed = bots.build(f.get, cfg, notes)
+        ai_list_failed = "bots-ai-block" in bots_failed
         sections.update(bsec); origin.update(borig)
-        # source temporarily unreachable -> keep the previous build's rule (no flapping PRs)
-        prev_path = Path(args.out)
-        if failed and prev_path.exists():
-            prev = {r["name"]: r for r in (yaml.safe_load(prev_path.read_text()) or {})
-                    .get("data", {}).get("trafficFilters", {}).get("rules", [])}
-            for name in sorted(failed):
-                if name in prev and name not in sections:
-                    sections[name] = [prev[name]]
-                    origin[name] = "previous build (source unavailable this run)"
-                    notes.append(f"{name}: source unavailable, kept previous version")
+        failed |= set(bots_failed)
+
+    # source temporarily unreachable -> keep the previous build's rule (no flapping PRs)
+    keep_previous(failed, sections, origin, notes, Path(args.out))
 
     # ---- base rules + allowlist
     allow = []
