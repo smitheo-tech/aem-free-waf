@@ -23,6 +23,7 @@ concurrency:
 jobs:
   regenerate:
     runs-on: ubuntu-latest
+    timeout-minutes: 10          # normal run is under 1 min; stops a hung upstream fetch from billing for hours
     steps:
       - uses: actions/checkout@v4
 
