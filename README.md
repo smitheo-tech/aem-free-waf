@@ -177,6 +177,16 @@ curl -sI "https://<dev-publish>/content/x.html" | grep -i content-usage   # cont
 - The regexes are tested with Python's engine; the CDN uses Fastly's PCRE. Always deploy to
   dev first.
 
+## Where it comes from
+
+The rules came out of [AEM Cost Audit](https://aemcostaudit.com/), our audits of AEM
+content requests. A blocked request is answered with a 4xx, which Adobe does not count
+as a content request, so these rules also keep the count down. When standard rules are
+enough and when the licensed WAF rules are worth it:
+[AEM WAF rules or standard traffic filter rules?](https://aemcostaudit.com/articles/standard-rules-alternative-to-licensed-waf-rules/)
+
+Maintained by [Smitheo](https://www.smitheo.com/lab/free-open-source-waf-rules-for-aem).
+
 ## Licence, warranty and trademarks
 
 The generator is licensed under the [Apache License 2.0](LICENSE). The generated
