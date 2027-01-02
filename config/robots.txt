@@ -85,6 +85,7 @@ User-agent: newsai
 User-agent: PanguBot
 User-agent: panscient
 User-agent: QwenBot
+User-agent: RiverBot
 User-agent: Scrapy
 User-agent: Sidetrade
 User-agent: Spider
